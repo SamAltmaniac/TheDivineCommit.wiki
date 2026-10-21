@@ -42,8 +42,8 @@ now using production data.
 3. Deploy the SQL schema with SqlPackage.
 4. Create the connections that point at specific items.
 5. Generate `parameter.yml`.
-6. Deploy everything else with fabric-cicd.
-7. Load data, then refresh.
+6. Deploy everything else with fabric-cicd, including lakehouse shortcuts.
+7. Load data, then refresh, and retry any shortcuts that couldn't be created.
 8. Finish what deployment doesn't cover: access, a few manual connections, a smoke test.
 
 ### 1. Deploy the storage items first
@@ -76,6 +76,15 @@ exist yet.
 Know what you're getting: fabric-cicd creates lakehouses, warehouses and SQL databases as **empty
 shells**. There are no warehouse tables, views or procedures, and no data anywhere. That comes
 later.
+
+Don't turn on shortcut publishing yet. fabric-cicd publishes a lakehouse's shortcuts at the same
+time as the lakehouse, and at this point two things are missing:
+
+- **There's no parameter file**, so shortcuts would keep prod's connection GUIDs and point at
+  prod's workspaces.
+- **There's no data**, so shortcuts to tables in another lakehouse may fail to create.
+
+Shortcuts come in step 6.
 
 ### 2. Wait for the SQL endpoints
 
@@ -112,6 +121,7 @@ points at a specific item. Roughly:
 |---|---|---|
 | Pipeline activities on a warehouse (Copy, Lookup, Script) | No. The ID and SQL host are stored in the pipeline | No, swap them in `parameter.yml` |
 | Notebooks, reports, Direct Lake models, internal shortcuts | No | No |
+| External shortcuts (ADLS, S3 and so on) | Yes, to the outside storage | Usually no, unless each environment has its own storage |
 | Dataflow Gen2 Lakehouse/Warehouse connectors | Yes, but it's just a sign-in | No |
 | Pipeline Invoke pipeline (new) and Semantic model refresh | Yes, but not tied to an item | No |
 | Import/DirectQuery semantic models on a warehouse or SQL endpoint | Yes, `server;database` | **Yes** |
@@ -156,6 +166,12 @@ containing them.
 Anything that can't be mapped deserves a look. Usually it's a reference to an item in another
 workspace, so decide whether the new workspace should keep pointing there.
 
+Include the lakehouse folders in the scan. Each lakehouse's shortcuts live in its
+`shortcuts.metadata.json`, and fabric-cicd runs that file through the parameter file before
+creating them. That's where cross-workspace shortcut targets and external shortcuts' connection
+GUIDs get swapped. Internal shortcuts to items in the same workspace are rebound by fabric-cicd
+itself.
+
 Then add the things a generator won't know about:
 
 - **Turn off schedules.** Otherwise copied pipelines and notebooks start running on their
@@ -176,19 +192,38 @@ Then add the things a generator won't know about:
 - **Semantic model bindings.** List the Import/DirectQuery models and the connections from step 4
   under `semantic_model_binding`.
 
-### 6. Deploy everything else in one call
+### 6. Deploy everything else in one call, with shortcuts
 
 ```python
-publish(OTHER_TYPES, "./fabric/parameter.yml")
+from fabric_cicd import append_feature_flag
+
+append_feature_flag("enable_shortcut_publish")
+append_feature_flag("continue_on_shortcut_failure")
+
+publish(["Lakehouse"] + OTHER_TYPES, "./fabric/parameter.yml")
 ```
 
 You don't need to sequence the remaining types yourself. Within a call, fabric-cicd publishes item
 types in its own dependency order: environments before notebooks, semantic models before reports,
 dataflows before pipelines, and so on.
 
-A few things to watch:
+**Shortcuts.** Three details make this work:
 
-- **Shortcuts** need `append_feature_flag("enable_shortcut_publish")`.
+- **`enable_shortcut_publish`** turns shortcut publishing on. Feature flags are global, so it
+  applies to every later call in the script, which is why it's set here and not before step 1.
+- **`"Lakehouse"` is in scope again**, because shortcuts are only published as part of publishing
+  lakehouses. Republishing the lakehouses is harmless, since they already exist as shells. This
+  time their `shortcuts.metadata.json` goes through the parameter file.
+- **`continue_on_shortcut_failure`** turns a failed shortcut into a warning instead of failing the
+  whole deploy. That matters here, because a shortcut to a table in another lakehouse can't be
+  created while that lakehouse is still empty.
+
+Publishing a lakehouse's shortcuts also **deletes any shortcuts on it that aren't in the repo**.
+That's harmless in a fresh workspace. Remember it before you point this at a workspace where people
+add shortcuts by hand.
+
+A few other things to watch:
+
 - **Unsupported item types** have to be recreated by hand. Check your repo against fabric-cicd's
   [supported item types](https://microsoft.github.io/fabric-cicd/latest/reference/item_types/).
 - **Don't run `unpublish_all_orphan_items`** here. It deletes items of the in-scope types that
@@ -198,8 +233,14 @@ A few things to watch:
 ### 7. Load data, then refresh
 
 The new workspace has no data. Run your ingestion pipelines and notebooks, or copy data across from
-the source. Only then refresh semantic models: Direct Lake and Import models will fail to refresh
-against empty or missing tables.
+the source.
+
+Then retry the shortcuts. Look through step 6's log for shortcut warnings. If there were any, run
+the step 6 call again now that their targets have data. Shortcuts are created with "create or
+overwrite", so rerunning is safe.
+
+Only then refresh semantic models: Direct Lake and Import models will fail to refresh against empty
+or missing tables, and that includes tables that come in through shortcuts.
 
 Turn schedules on when you're ready for the workspace to run by itself.
 
@@ -227,8 +268,8 @@ Treat a new workspace as a set of new items that happen to share names with the 
 3. Schema.
 4. Item-specific connections.
 5. A parameter file that maps every source value to its target equivalent, with schedules turned off.
-6. Everything else in one fabric-cicd call.
-7. Data and refresh.
+6. Everything else in one fabric-cicd call, with lakehouses back in scope and shortcut publishing on.
+7. Data, a retry of any failed shortcuts, then refresh.
 8. Access and the manual connections.
 
 Get the order right and fabric-cicd does the heavy lifting. Get it wrong and you'll either fail
